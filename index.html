@@ -178,6 +178,9 @@ body.impcal .gantt{overflow:visible;border:none}
 .bmicro.ecoute{background:var(--rouge,#c0392b);color:#fff;animation:clig 1s infinite}
 @keyframes clig{50%{opacity:.55}}
 </style>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 </head>
 <body>
 <div class="wrap" id="root"></div>
@@ -782,85 +785,97 @@ function changer(){
   catch(e){ msg("Pas pu enregistrer dans ce navigateur.", true); }
   Sync.plusTard();
 }
-/* ---------- synchronisation PC <-> téléphone (GitHub, chiffré) ---------- */
+/* ---------- synchronisation PC <-> téléphone (Firebase, connexion Google) ---------- */
+var FIREBASE_CONFIG={
+  apiKey:"AIzaSyDaQ-OLaSzdi7DXds0E5GmT-Mjc2EefI98",
+  authDomain:"planning-16c4b.firebaseapp.com",
+  projectId:"planning-16c4b",
+  storageBucket:"planning-16c4b.firebasestorage.app",
+  messagingSenderId:"52302503479",
+  appId:"1:52302503479:web:f5a152674156bc641ca9b2"
+};
 var Sync=(function(){
-  var KT="planning-sync-token", KG="planning-sync-gist", KB="planning-sync-base", FICHIER="planning-taches.chiffre.json";
-  var API="https://api.github.com";
-  var timer=null, enCours=false, etat={txt:"",err:false,quand:0};
-  function lire(k){ try{ return localStorage.getItem(k)||""; }catch(e){ return ""; } }
-  function ecrire(k,v){ try{ if(v) localStorage.setItem(k,v); else localStorage.removeItem(k); }catch(e){} }
-  function actif(){ return !!lire(KT); }
-  function b64(buf){ var b=new Uint8Array(buf), s=""; for(var i=0;i<b.length;i++) s+=String.fromCharCode(b[i]); return btoa(s); }
-  function deb64(t){ var s=atob(t), b=new Uint8Array(s.length); for(var i=0;i<s.length;i++) b[i]=s.charCodeAt(i); return b; }
-  function cle(){ var tok=lire(KT); return crypto.subtle.digest("SHA-256", new TextEncoder().encode("planning-taches|"+tok)).then(function(h){ return crypto.subtle.importKey("raw",h,"AES-GCM",false,["encrypt","decrypt"]); }); }
-  function chiffrer(obj){ var iv=crypto.getRandomValues(new Uint8Array(12)); return cle().then(function(k){ return crypto.subtle.encrypt({name:"AES-GCM",iv:iv},k,new TextEncoder().encode(JSON.stringify(obj))); }).then(function(c){ return JSON.stringify({v:1,iv:b64(iv),data:b64(c)}); }); }
-  function dechiffrer(txt){ var o=JSON.parse(txt); return cle().then(function(k){ return crypto.subtle.decrypt({name:"AES-GCM",iv:deb64(o.iv)},k,deb64(o.data)); }).then(function(b){ return JSON.parse(new TextDecoder().decode(b)); }); }
-  function gh(methode,chemin,corps){
-    return fetch(API+chemin,{method:methode,headers:{"Authorization":"Bearer "+lire(KT),"Accept":"application/vnd.github+json"},body:corps?JSON.stringify(corps):undefined}).then(function(r){
-      if(r.status===401) throw {code:"code"}; if(!r.ok) throw {code:"http",status:r.status}; return r.json();
-    });
-  }
+  var auth=null, db=null, user=null, docRef=null, stop=null, timer=null, enCours=false, pret=false, dernierDistant=0;
+  var etat={txt:"",err:false,quand:0};
+  // nettoyer l'ancienne synchro GitHub
+  try{ ["planning-sync-token","planning-sync-gist","planning-sync-base","planning-sync-user"].forEach(function(k){ localStorage.removeItem(k); }); }catch(e){}
   function dire(t,err){ etat={txt:t,err:!!err,quand:Date.now()}; var e=document.getElementById("syncEtat"); if(e){ e.textContent=t; e.className="info"+(err?" erreur":""); } }
-  function trouverGist(){
-    var id=lire(KG); if(id) return Promise.resolve(id);
-    return gh("GET","/gists?per_page=100").then(function(l){
-      for(var i=0;i<l.length;i++) if(l[i].files && l[i].files[FICHIER]){ ecrire(KG,l[i].id); return l[i].id; }
-      return chiffrer(S).then(function(c){ var f={}; f[FICHIER]={content:c};
-        return gh("POST","/gists",{description:"Planning de tâches (chiffré, ne pas modifier)",public:false,files:f}); }).then(function(g){ ecrire(KG,g.id); ecrire(KB,String(S.maj||0)); return g.id; });
-    });
-  }
-  function lireDistant(id){
-    return gh("GET","/gists/"+id).then(function(g){
-      var f=g.files&&g.files[FICHIER]; if(!f) { ecrire(KG,""); throw {code:"perdu"}; }
-      if(f.truncated) return fetch(f.raw_url).then(function(r){ return r.text(); });
-      return f.content;
-    }).then(dechiffrer);
-  }
-  function envoyer(id){ return chiffrer(S).then(function(c){ var f={}; f[FICHIER]={content:c}; return gh("PATCH","/gists/"+id,{files:f}); }).then(function(){ ecrire(KB,String(S.maj||0)); }); }
   function heure(){ var d=new Date(); return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0"); }
-  // tirer puis pousser : on garde toujours la version la plus récente
+  function dispo(){ return typeof firebase!=="undefined" && !!auth; }
+  function actif(){ return !!user; }
+  function prendre(D){
+    S=D; normaliser(); try{ localStorage.setItem(CLE,JSON.stringify(S)); }catch(e){}
+    if(document.getElementById("modale")) { pret=true; return; } // ne pas casser une fenêtre ouverte
+    rendu();
+  }
+  function envoyer(){
+    if(!docRef) return Promise.resolve();
+    var m=S.maj||Date.now();
+    return docRef.set({json:JSON.stringify(S),maj:m}).then(function(){ dernierDistant=m; dire("✓ Synchronisé à "+heure()); });
+  }
+  function ecouter(){
+    if(stop) stop();
+    docRef=db.collection("users").doc(user.uid).collection("donnees").doc("planning");
+    dire("Synchronisation…");
+    var premier=true;
+    stop=docRef.onSnapshot(function(snap){
+      if(snap.metadata && snap.metadata.hasPendingWrites) return; // c'est notre propre envoi
+      var d=snap.exists?snap.data():null, dist=(d&&d.maj)||0, loc=S.maj||0;
+      dernierDistant=Math.max(dernierDistant,dist);
+      if(d && dist>loc){
+        var D; try{ D=JSON.parse(d.json); }catch(e){ D=null; }
+        if(D&&D.taches){ prendre(D); dire("✓ Mis à jour avec ton autre appareil à "+heure()); }
+      } else if(premier && (!d || loc>dist)){
+        envoyer().catch(erreur);
+      } else dire("✓ Synchronisé à "+heure());
+      premier=false;
+    }, erreur);
+  }
+  function erreur(e){
+    var c=e&&e.code||"";
+    if(c==="permission-denied") dire("Accès refusé par Firebase. Déconnecte-toi puis reconnecte-toi.",true);
+    else if(c==="auth/popup-closed-by-user"||c==="auth/cancelled-popup-request") dire("Connexion annulée.",true);
+    else if(c==="auth/unauthorized-domain") dire("Ce site n'est pas autorisé dans Firebase (Authentication > Paramètres > Domaines autorisés).",true);
+    else dire("Pas de connexion pour l'instant, nouvel essai tout seul dès que possible.",true);
+  }
   function maintenant(){
     if(!actif()||enCours) return Promise.resolve();
+    if((S.maj||0)<=dernierDistant){ dire("✓ Synchronisé à "+heure()); return Promise.resolve(); }
     enCours=true; dire("Synchronisation…");
-    var id;
-    return trouverGist().then(function(g){ id=g; return lireDistant(id); }).then(function(D){
-      var loc=S.maj||0, dist=(D&&D.maj)||0, base=+lire(KB)||0;
-      if(dist>loc){ S=D; normaliser(); try{ localStorage.setItem(CLE,JSON.stringify(S)); }catch(e){} ecrire(KB,String(dist)); rendu();
-        dire("✓ Mis à jour avec ton autre appareil à "+heure()+(loc>base?" (tes derniers changements ici étaient plus anciens)":"")); return; }
-      if(loc>dist) return envoyer(id).then(function(){ dire("✓ Synchronisé à "+heure()); });
-      dire("✓ Synchronisé à "+heure());
-    }).catch(function(e){
-      if(e&&e.code==="code") dire("Le code d'accès GitHub ne marche plus. Remets-en un nouveau.",true);
-      else if(e&&e.code==="perdu") dire("Le fichier en ligne a disparu, il sera recréé.",true);
-      else if(e&&e.name==="OperationError") dire("Impossible de lire les données en ligne : utilise le même code d'accès sur tous tes appareils.",true);
-      else dire("Pas de connexion pour l'instant, nouvel essai plus tard.",true);
-    }).then(function(){ enCours=false; });
+    return envoyer().catch(erreur).then(function(){ enCours=false; });
   }
-  function plusTard(){ if(!actif()) return; clearTimeout(timer); dire("Changement à synchroniser…"); timer=setTimeout(maintenant,1500); }
-  function activer(tok){
-    tok=(tok||"").trim(); if(!tok){ dire("Colle ton code d'accès GitHub.",true); return; }
-    ecrire(KT,tok); ecrire(KG,""); dire("Connexion…");
-    gh("GET","/user").then(function(u){ ecrire("planning-sync-user",u.login||""); rendu(); return maintenant(); })
-      .catch(function(e){ ecrire(KT,""); rendu(); dire(e&&e.code==="code"?"Ce code d'accès n'est pas bon. Vérifie que tu l'as copié en entier.":"Pas pu se connecter à GitHub. Réessaie.",true); });
+  function plusTard(){ if(!actif()) return; clearTimeout(timer); dire("Changement à synchroniser…"); timer=setTimeout(maintenant,1000); }
+  function activer(){
+    if(!dispo()){ dire("Firebase ne s'est pas chargé. Vérifie ta connexion internet et recharge la page.",true); return; }
+    var p=new firebase.auth.GoogleAuthProvider(); p.setCustomParameters({prompt:"select_account"});
+    dire("Connexion…");
+    auth.signInWithPopup(p).catch(function(e){
+      if(e&&(e.code==="auth/popup-blocked"||e.code==="auth/operation-not-supported-in-this-environment")) return auth.signInWithRedirect(p);
+      throw e;
+    }).catch(erreur);
   }
-  function arreter(){ ecrire(KT,""); ecrire(KG,""); ecrire(KB,""); ecrire("planning-sync-user",""); rendu(); }
-  // revérifier quand on revient sur la page, et toutes les minutes
-  document.addEventListener("visibilitychange",function(){ if(!document.hidden) maintenant(); });
-  window.addEventListener("focus",function(){ maintenant(); });
-  setInterval(function(){ if(!document.hidden) maintenant(); },60000);
-  return {actif:actif,maintenant:maintenant,plusTard:plusTard,activer:activer,arreter:arreter,etat:function(){return etat;},user:function(){return lire("planning-sync-user");}};
+  function arreter(){ if(stop){ stop(); stop=null; } docRef=null; if(auth) auth.signOut(); }
+  if(typeof firebase!=="undefined"){
+    try{
+      firebase.initializeApp(FIREBASE_CONFIG);
+      auth=firebase.auth(); db=firebase.firestore();
+      auth.getRedirectResult().catch(erreur);
+      auth.onAuthStateChanged(function(u){
+        user=u||null;
+        if(user) ecouter(); else { if(stop){ stop(); stop=null; } docRef=null; dire(""); }
+        if(!document.getElementById("modale")) rendu();
+      });
+    }catch(e){ auth=null; }
+  }
+  // quand on ferme une fenêtre, afficher ce qui est arrivé entre-temps
+  setInterval(function(){ if(pret && !document.getElementById("modale")){ pret=false; rendu(); } },1000);
+  return {actif:actif,maintenant:maintenant,plusTard:plusTard,activer:activer,arreter:arreter,etat:function(){return etat;},
+    user:function(){ return user?(user.email||user.displayName||""):""; }};
 })();
 var AIDE=[
-  {t:"Ce qu'il te faut",c:'<p>Avec la synchro, ton planning est <b>le même sur ton PC et ton téléphone</b>, tout seul.</p><p>Il te faut :</p><ul><li>un <b>compte GitHub</b> (gratuit),</li><li>un <b>code d\'accès</b> que tu crées une seule fois.</li></ul><p>Ça prend environ <b>5 minutes</b>. Ton planning reste <b>privé et chiffré</b> : personne d\'autre ne peut le lire.</p><p class="info">Tu as déjà un compte GitHub ? Passe directement à l\'étape 6.</p>'},
-  {t:"Créer ton compte GitHub (1/4) : ouvrir l\'inscription",c:'<ol><li>Clique sur ce lien : <a href="https://github.com/signup" target="_blank" rel="noopener"><b>github.com/signup</b></a>. Il s\'ouvre dans un nouvel onglet.</li><li>Tu arrives sur la page « <b>Sign up for GitHub</b> » (Créer un compte GitHub).</li><li>Garde cette fenêtre d\'aide ouverte ici pour suivre les étapes.</li></ol><p class="info">La page GitHub est en anglais, c\'est normal. Je te traduis chaque mot important.</p>'},
-  {t:"Créer ton compte GitHub (2/4) : remplir le formulaire",c:'<ol><li><b>Email</b> : tape ton adresse e-mail (perso ou pro, comme tu veux).</li><li><b>Password</b> (mot de passe) : au moins <b>8 caractères</b>, avec au moins <b>un chiffre</b> et <b>une lettre minuscule</b>. Exemple de forme : <i>planning2026nadir</i> (choisis le tien !).</li><li><b>Username</b> (nom d\'utilisateur) : un nom unique, sans espace. Par exemple <i>prenom-nom</i>. Si le nom est pris, GitHub te le dit en rouge : ajoute un chiffre.</li><li><b>Your Country/Region</b> : choisis <b>France</b>.</li><li>La case pour recevoir des pubs par mail : tu peux la laisser <b>décochée</b>.</li><li>Clique sur <b>Continue</b> (ou <b>Create account</b>).</li></ol>'},
-  {t:"Créer ton compte GitHub (3/4) : prouver que tu n\'es pas un robot",c:'<ol><li>GitHub affiche une petite épreuve : cliquer sur <b>Verify</b> (Vérifier), puis par exemple choisir la bonne image.</li><li>Fais ce qu\'il demande, puis clique sur <b>Submit</b> (Envoyer).</li><li>Si tu te trompes, ce n\'est pas grave : il te redonne une autre épreuve.</li></ol>'},
-  {t:"Créer ton compte GitHub (4/4) : valider avec le code reçu par mail",c:'<ol><li>Va dans ta <b>boîte mail</b> : GitHub t\'a envoyé un mail avec un <b>code à 8 chiffres</b> (« launch code »).</li><li>Pas de mail ? Regarde dans les <b>spams / courriers indésirables</b>, et attends 1 ou 2 minutes.</li><li>Tape ce code sur la page GitHub. Ton compte est créé ✅</li><li>GitHub te demande ensuite de te <b>connecter</b> (« Sign in ») : tape ton e-mail ou ton nom d\'utilisateur, puis ton mot de passe.</li><li>S\'il te pose des questions (ton métier, etc.), clique sur <b>Skip</b> (Passer) en bas de la page.</li></ol><p class="info">Note bien ton e-mail, ton nom d\'utilisateur et ton mot de passe quelque part.</p>'},
-  {t:"Ouvrir la page du code d\'accès",c:'<ol><li>Reste connecté à GitHub.</li><li>Clique sur ce lien : <a href="https://github.com/settings/tokens/new?scopes=gist&description=Planning%20de%20taches" target="_blank" rel="noopener"><b>créer mon code d\'accès</b></a>.</li><li>Si GitHub te redemande ton mot de passe, tape-le.</li></ol><p>Une page « <b>New personal access token (classic)</b> » s\'ouvre. Le nom « Planning de taches » est déjà rempli.</p>'},
-  {t:"Régler le code d\'accès",c:'<ol><li>À « <b>Expiration</b> », choisis <b>No expiration</b> (sinon il faudra en refaire un plus tard).</li><li>Dans la liste des cases, vérifie que <b>seule la case « gist »</b> est cochée. Ne coche rien d\'autre.</li><li>Descends tout en bas et clique sur le bouton vert <b>Generate token</b>.</li></ol>'},
-  {t:"Copier ton code",c:'<ol><li>GitHub affiche un code qui commence par <b>ghp_</b>.</li><li>Clique sur l\'icône 📋 à côté pour le <b>copier</b>.</li><li><b>Garde-le</b> dans tes notes ou envoie-le-toi par mail : GitHub ne te le montrera <b>plus jamais</b>, et tu en auras besoin sur ton téléphone.</li></ol><p class="info">Ne donne ce code à personne : c\'est ta clé.</p>'},
-  {t:"Activer la synchro sur ce PC",c:'<ol><li>Ferme cette fenêtre.</li><li>Dans « ☁️ Synchroniser PC et téléphone », <b>colle ton code</b> dans la case « Code d\'accès GitHub ».</li><li>Clique sur <b>Activer la synchro</b>.</li><li>Tu dois voir <b>« Activée »</b> en vert et « ✓ Synchronisé ».</li></ol>'},
-  {t:"Activer la synchro sur ton téléphone",c:'<ol><li>Sur ton téléphone, ouvre <b>shopintoons.github.io/planning</b>.</li><li>Astuce : ajoute la page sur ton écran d\'accueil (Android : menu ⋮ → <b>Ajouter à l\'écran d\'accueil</b> · iPhone : bouton Partager → <b>Sur l\'écran d\'accueil</b>).</li><li>En bas de la page, colle <b>le même code</b> et clique sur <b>Activer la synchro</b>.</li><li>Ton planning du PC apparaît. 🎉</li></ol><p>Ensuite, tout se met à jour tout seul entre tes appareils.</p><p class="info">Pas de compte GitHub ? Utilise « Sauvegarder dans un fichier » puis « Ouvrir une sauvegarde » sur l\'autre appareil.</p>'}
+  {t:"Comment ça marche",c:'<p>Avec la synchro, ton planning est <b>le même sur ton PC et ton téléphone</b>, en direct.</p><p>Il te faut juste un <b>compte Google</b> (une adresse Gmail).</p><p>Ton planning reste <b>privé</b> : personne d\'autre ne peut le voir, même pas tes collègues qui utilisent le même site.</p>'},
+  {t:"Sur ce PC",c:'<ol><li>Ferme cette fenêtre.</li><li>Dans « ☁️ Synchroniser PC et téléphone », clique sur <b>Se connecter avec Google</b>.</li><li>Choisis ton compte Gmail et accepte.</li><li>Tu dois voir <b>« Connecté »</b> en vert.</li></ol>'},
+  {t:"Sur ton téléphone",c:'<ol><li>Sur ton téléphone, ouvre <b>shopintoons.github.io/planning</b>.</li><li>Astuce : ajoute la page sur ton écran d\'accueil (Android : menu ⋮ → <b>Ajouter à l\'écran d\'accueil</b> · iPhone : bouton Partager → <b>Sur l\'écran d\'accueil</b>).</li><li>En bas de la page, clique sur <b>Se connecter avec Google</b> avec <b>le même compte Gmail</b>.</li><li>Ton planning du PC apparaît. 🎉</li></ol><p>Ensuite, tout se met à jour tout seul entre tes appareils.</p>'}
 ];
 function ouvrirAide(n){
   fermerModale(); n=Math.max(0,Math.min(AIDE.length-1,n||0));
@@ -874,7 +889,7 @@ function ouvrirAide(n){
   document.body.appendChild(m);
   m.addEventListener("click",function(ev){
     var t=ev.target;
-    if(t===m || t.id==="aideFin" || t.id==="aideFerme"){ ev.preventDefault(); fermerModale(); if(t.id==="aideFin"){ var c=document.getElementById("syncTok"); if(c){ c.scrollIntoView({behavior:"smooth",block:"center"}); setTimeout(function(){ c.focus(); },350); } } return; }
+    if(t===m || t.id==="aideFin" || t.id==="aideFerme"){ ev.preventDefault(); fermerModale(); if(t.id==="aideFin"){ var c=document.getElementById("bSyncOn"); if(c){ c.scrollIntoView({behavior:"smooth",block:"center"}); setTimeout(function(){ c.focus(); },350); } } return; }
     var a=t.getAttribute&&t.getAttribute("data-aide"); if(a!==null && a!==undefined){ ouvrirAide(+a); }
   });
 }
@@ -922,15 +937,15 @@ function carteSync(){
   var h='<div class="carte pasimp"><h2>☁️ Synchroniser PC et téléphone</h2>';
   if(Sync.actif()){
     var e=Sync.etat();
-    h+='<div class="ligne" style="align-items:center"><span class="pastille" style="background:var(--vert)">Activée</span>'+(Sync.user()?'<span>Compte GitHub : <b>'+esc(Sync.user())+'</b></span>':'')+
-       '<button id="bSyncNow">🔄 Synchroniser maintenant</button><button id="bAide">❓ Comment faire ?</button><button id="bSyncStop" style="color:var(--rouge)">Arrêter sur cet appareil</button></div>'+
+    h+='<div class="ligne" style="align-items:center"><span class="pastille" style="background:var(--vert)">Connecté</span>'+(Sync.user()?'<span>Compte : <b>'+esc(Sync.user())+'</b></span>':'')+
+       '<button id="bSyncNow">🔄 Synchroniser maintenant</button><button id="bAide">❓ Comment faire ?</button><button id="bSyncStop" style="color:var(--rouge)">Se déconnecter</button></div>'+
        '<div id="syncEtat" class="info'+(e.err?' erreur':'')+'">'+esc(e.txt||"")+'</div>'+
-       '<div class="info">Chaque changement est envoyé tout seul. Sur ton autre appareil, le planning se met à jour quand tu ouvres la page (et toutes les minutes). Tes données sont <b>chiffrées</b> : même sur GitHub, personne ne peut les lire sans ton code.</div>';
+       '<div class="info">Chaque changement est envoyé tout seul et apparaît <b>en direct</b> sur ton autre appareil connecté avec le même compte Google. Ton planning est <b>privé</b> : toi seul peux le voir.</div>';
   } else {
-    h+='<div class="info" style="margin-top:0">Pour avoir le même planning sur ton PC et ton téléphone, sans envoyer de fichier. Il faut un compte GitHub gratuit et un <b>code d\'accès</b> (à faire une seule fois).</div>'+
-       '<div class="ligne" style="margin:12px 0"><button id="bAide" class="principal" style="background:var(--bleu);border-color:var(--bleu)">❓ Comment faire ? (étapes pas à pas)</button><button id="bCompte">👤 Créer un compte GitHub</button></div>'+
-       '<div class="ligne"><label style="flex:1;min-width:220px">Code d\'accès GitHub<input type="password" id="syncTok" placeholder="ghp_…" autocomplete="off" style="width:100%"></label><button id="bSyncOn" class="principal">Activer la synchro</button></div>'+
-       '<div id="syncEtat" class="info"></div>';
+    var e2=Sync.etat();
+    h+='<div class="info" style="margin-top:0">Pour avoir le même planning sur ton PC et ton téléphone, en direct. Connecte-toi avec ton <b>compte Google</b> (Gmail) sur chaque appareil.</div>'+
+       '<div class="ligne" style="margin:12px 0"><button id="bSyncOn" class="principal">🔑 Se connecter avec Google</button><button id="bAide">❓ Comment faire ?</button></div>'+
+       '<div id="syncEtat" class="info'+(e2.err?' erreur':'')+'">'+esc(e2.txt||"")+'</div>';
   }
   return h+'</div>';
 }
@@ -1007,11 +1022,10 @@ document.addEventListener("click",function(ev){
   else if(t.id==="bAide"){ ouvrirAide(0); }
   else if(t.id==="bMulti"){ S.multiOuvert=!S.multiOuvert; sauverSeul(); rendu(); var ta=document.getElementById("fMulti"); if(ta) ta.focus(); }
   else if(t.id==="bMultiOk"){ ajouterMulti(); }
-  else if(t.id==="bCompte"){ ouvrirAide(1); }
-  else if(t.id==="bSyncOn"){ Sync.activer(document.getElementById("syncTok").value); }
+  else if(t.id==="bSyncOn"){ Sync.activer(); }
   else if(t.id==="bSyncNow"){ Sync.maintenant(); }
   else if(t.id==="bSyncStop"){
-    if(t.getAttribute("data-ok")!=="1"){ t.setAttribute("data-ok","1"); t.textContent="Sûr ? Clique encore"; setTimeout(function(){ if(t.isConnected){ t.removeAttribute("data-ok"); t.textContent="Arrêter sur cet appareil"; } },3000); return; }
+    if(t.getAttribute("data-ok")!=="1"){ t.setAttribute("data-ok","1"); t.textContent="Sûr ? Clique encore"; setTimeout(function(){ if(t.isConnected){ t.removeAttribute("data-ok"); t.textContent="Se déconnecter"; } },3000); return; }
     Sync.arreter();
   }
   else if(t.id==="bDates"){ S.datesFermee=!S.datesFermee; changer(); }
@@ -1029,7 +1043,6 @@ document.addEventListener("change",function(ev){ if(ev.target.id==="fichier" && 
 try{ var loc=localStorage.getItem(CLE); if(loc){ var L=JSON.parse(loc); if(L&&L.taches) S=L; } }catch(e){}
 normaliser();
 rendu();
-if(Sync.actif()) Sync.maintenant();
 })();
 </script>
 </body>
