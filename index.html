@@ -172,6 +172,11 @@ body.impcal .gantt{overflow:visible;border:none}
 .titreimp{display:none}
 @media print{ .pasimp,.carte.ajout{display:none} body{background:#fff} .gantt{overflow:visible} *{-webkit-print-color-adjust:exact;print-color-adjust:exact} }
 @media (max-width:640px){ .gnom{width:var(--N,130px)} input[type=text]{min-width:0;width:100%} label{width:100%} }
+.avecbtn{display:flex;gap:6px;align-items:stretch}
+.avecbtn>input,.avecbtn>select{flex:1;min-width:0}
+.bmicro,.bcal{padding:0 10px;font-size:18px;line-height:1;cursor:pointer}
+.bmicro.ecoute{background:var(--rouge,#c0392b);color:#fff;animation:clig 1s infinite}
+@keyframes clig{50%{opacity:.55}}
 </style>
 </head>
 <body>
@@ -273,7 +278,7 @@ function rendu(){
 
   // 2. ajouter
   var t = edition ? S.taches.filter(function(x){return x.id===edition;})[0] : null;
-  var opts='<option value="suite">Après la tâche d\'avant</option><option value="debut">Dès le début du planning</option><option value="date">À une date précise</option>';
+  var opts='<option value="date">📅 À une date précise</option><option value="suite">Après la tâche d\'avant</option><option value="debut">Dès le début du planning</option>';
   var avant = S.taches.slice(0, t ? S.taches.indexOf(t) : nb);
   avant.forEach(function(x){
     if(estP(x)) return;
@@ -288,11 +293,11 @@ function rendu(){
        '<label>Couleur<input type="color" id="pCoul" value="#5B3A6B" style="width:52px;height:38px;border:1px solid #CCD0D8;border-radius:8px;padding:2px"></label>'+
        '<button type="submit" class="principal">📁 Créer le projet</button></form>')+
      '<form id="form" class="ligne" autocomplete="off">'+
-     '<label>Nom de la tâche<input type="text" id="fNom" required maxlength="80" placeholder="Ex : Préparer le dossier" value="'+(t?esc(t.nom):'')+'"></label>'+
+     '<label>Nom de la tâche<span class="avecbtn"><input type="text" id="fNom" required maxlength="80" placeholder="Ex : Préparer le dossier" value="'+(t?esc(t.nom):'')+'"><button type="button" class="bmicro" data-micro="fNom" title="Dicter la tâche">🎤</button></span></label>'+
      '<label>Nombre de jours<input type="number" id="fJours" min="1" max="365" value="'+(t?t.jours:1)+'"></label>'+
      (t||!projets.length?'':'<label>Dans le projet<select id="fProj"><option value="">Sans projet</option>'+projets.map(function(pp){return '<option value="'+pp.id+'"'+(S.dernierProjet===pp.id?' selected':'')+'>📁 '+esc(pp.nom)+'</option>';}).join('')+'</select></label>')+
-     '<label>Elle commence<select id="fMode">'+opts+'</select></label>'+
-     '<label id="fDateL" style="display:none">Date de début<input type="date" id="fDate" value="'+(t&&t.date?t.date:S.debut)+'"></label>'+
+     '<label>Elle commence<span class="avecbtn"><select id="fMode">'+opts+'</select><button type="button" class="bcal" data-cal="fMode,fDate,fDateL" title="Choisir une date">📅</button></span></label>'+
+     '<label id="fDateL" style="display:none">Date de début<input type="date" id="fDate" value="'+(t&&t.date?t.date:iso(new Date()))+'"></label>'+
      '<button type="submit" class="principal">'+(t?'Enregistrer':'+ Ajouter')+'</button>'+
      (t?'<button type="button" id="fAnnul">Annuler</button>':'')+
      '</form>'+(t?'':blocMulti(projets))+'</div><div class="etat" id="etat"></div></div>';
@@ -426,6 +431,7 @@ function rendu(){
   if(selM){ selM.addEventListener("change",voirDate); }
   if(t){ var sel=document.getElementById("fMode"); sel.value = t.mode==="avec"||t.mode==="apres" ? t.mode+":"+t.ref : t.mode; if(!sel.value) sel.value="suite"; }
   voirDate();
+  outilsSaisie(document);
   brancher();
 }
 
@@ -479,8 +485,42 @@ function brancher(){
     changer();
   }); });
 }
+/* ---------- dictée + bouton calendrier ---------- */
+function outilsSaisie(zone){
+  var Reco=window.SpeechRecognition||window.webkitSpeechRecognition;
+  zone.querySelectorAll(".bmicro").forEach(function(b){
+    if(!Reco){ b.style.display="none"; return; }
+    var champ=document.getElementById(b.getAttribute("data-micro")), reco=null;
+    b.addEventListener("click",function(){
+      if(reco){ reco.stop(); return; }
+      reco=new Reco(); reco.lang="fr-FR"; reco.interimResults=true; reco.continuous=false;
+      var avant=champ.value.trim();
+      reco.onresult=function(ev){
+        var txt=""; for(var i=0;i<ev.results.length;i++) txt+=ev.results[i][0].transcript;
+        txt=txt.trim(); if(txt) txt=txt.charAt(0).toUpperCase()+txt.slice(1);
+        champ.value=((avant?avant+" ":"")+txt).slice(0,80);
+      };
+      reco.onerror=function(ev){
+        if(ev.error==="not-allowed"||ev.error==="service-not-allowed") msg("Le micro est bloqué. Autorise-le dans les réglages du navigateur.",true);
+        else if(ev.error==="no-speech") msg("Je n'ai rien entendu. Réessaie en parlant après avoir appuyé sur 🎤.",true);
+      };
+      reco.onend=function(){ reco=null; b.classList.remove("ecoute"); b.textContent="🎤"; champ.focus(); };
+      try{ reco.start(); b.classList.add("ecoute"); b.textContent="⏹"; }catch(e){ reco=null; }
+    });
+  });
+  zone.querySelectorAll(".bcal").forEach(function(b){
+    var ids=b.getAttribute("data-cal").split(","), sel=document.getElementById(ids[0]), d=document.getElementById(ids[1]), l=document.getElementById(ids[2]);
+    b.addEventListener("click",function(){
+      if(sel.value!=="date") d.value=iso(new Date());
+      sel.value="date"; if(l) l.style.display="";
+      sel.dispatchEvent(new Event("change"));
+      try{ d.showPicker(); }catch(e){ d.focus(); d.click(); }
+    });
+    d.addEventListener("change",function(){ if(sel.value!=="date"){ sel.value="date"; sel.dispatchEvent(new Event("change")); } });
+  });
+}
 function optionsPour(t){
-  var o='<option value="suite">Après la tâche d\'avant</option><option value="debut">Dès le début du planning</option><option value="date">À une date précise</option>';
+  var o='<option value="date">📅 À une date précise</option><option value="suite">Après la tâche d\'avant</option><option value="debut">Dès le début du planning</option>';
   S.taches.slice(0,S.taches.indexOf(t)).forEach(function(x){
     if(estP(x)) return;
     o+='<option value="avec:'+x.id+'">En même temps que « '+esc(x.nom)+' »</option>';
@@ -541,10 +581,10 @@ function ouvrirModale(id){
   m.innerHTML='<div class="boite" role="dialog" aria-modal="true"><h3>Modifier la tâche</h3>'+
     '<div class="dates">Actuellement : du '+fr(cc.deb)+' au '+fr(cc.fin)+'</div>'+
     '<form id="mForm" class="champs" autocomplete="off">'+
-    '<label>Nom de la tâche<input type="text" id="mNom" required maxlength="80" value="'+esc(t.nom)+'"></label>'+
+    '<label>Nom de la tâche<span class="avecbtn"><input type="text" id="mNom" required maxlength="80" value="'+esc(t.nom)+'"><button type="button" class="bmicro" data-micro="mNom" title="Dicter la tâche">🎤</button></span></label>'+
     '<div class="ligne"><label>Nombre de jours<input type="number" id="mJours" min="1" max="365" value="'+t.jours+'"></label>'+
     '<label id="mDateL">Date de début<input type="date" id="mDate" value="'+(t.date||iso(cc.deb))+'"></label></div>'+
-    '<label>Elle commence<select id="mMode">'+optionsPour(t)+'</select></label>'+
+    '<label>Elle commence<span class="avecbtn"><select id="mMode">'+optionsPour(t)+'</select><button type="button" class="bcal" data-cal="mMode,mDate,mDateL" title="Choisir une date">📅</button></span></label>'+
     (S.taches.some(estP)?'<label>Projet<select id="mProj"><option value="">Sans projet</option>'+S.taches.filter(estP).map(function(pp){return '<option value="'+pp.id+'"'+(t.projet===pp.id?' selected':'')+'>📁 '+esc(pp.nom)+'</option>';}).join('')+'</select></label>':'')+
     '<label class="coche"><input type="checkbox" id="mFait" '+(t.fait?'checked':'')+'> Tâche faite</label>'+
     '<div class="ligne" style="align-items:center"><label class="coche"><input type="checkbox" id="mCoulOn" '+(t.couleur?'checked':'')+'> Couleur de la barre</label><input type="color" id="mCoul" value="'+(t.couleur||"#8E44AD")+'" style="width:46px;height:34px;border:1px solid #CCD0D8;border-radius:6px;padding:2px"><span class="info" style="margin:0">(sinon : couleur selon l\'état)</span></div>'+
@@ -555,6 +595,7 @@ function ouvrirModale(id){
   sel.value = (t.mode==="avec"||t.mode==="apres") ? t.mode+":"+t.ref : t.mode; if(!sel.value) sel.value="suite";
   function voir(){ dl.style.display = sel.value==="date" ? "" : "none"; }
   sel.addEventListener("change",voir); voir();
+  outilsSaisie(m);
   document.getElementById("mCoul").addEventListener("input",function(){ document.getElementById("mCoulOn").checked=true; });
   document.getElementById("mNom").focus();
   m.addEventListener("click",function(ev){ if(ev.target===m) fermerModale(); });
@@ -857,8 +898,8 @@ function blocMulti(projets){
      '<div class="ligne" style="margin-top:10px">'+
      (projets.length?'<label>Dans le projet<select id="fMultiProj"><option value="">Sans projet</option>'+projets.map(function(pp){return '<option value="'+pp.id+'"'+(S.dernierProjet===pp.id?' selected':'')+'>📁 '+esc(pp.nom)+'</option>';}).join('')+'</select></label>':'')+
      '<label>Les tâches<select id="fMultiMode"><option value="suite">s\'enchaînent l\'une après l\'autre</option><option value="avec">se font toutes en même temps</option></select></label>'+
-     '<label>La première commence<select id="fMultiDep"><option value="suite">après la tâche d\'avant</option><option value="date">à une date précise</option></select></label>'+
-     '<label id="fMultiDateL" style="display:none">Date<input type="date" id="fMultiDate" value="'+iso(new Date())+'"></label>'+
+     '<label>La première commence<select id="fMultiDep"><option value="date">📅 à une date précise</option><option value="suite">après la tâche d\'avant</option></select></label>'+
+     '<label id="fMultiDateL">Date<input type="date" id="fMultiDate" value="'+iso(new Date())+'"></label>'+
      '<button type="button" id="bMultiOk" class="principal" disabled>+ Ajouter</button></div></div>';
   return h+'</div>';
 }
